@@ -27,41 +27,57 @@ import { fileIo as fs, ReadOptions, WriteOptions, Filter, ListFileOptions} from 
 
 import abilityAccessCtrl, { Permissions } from '@ohos.abilityAccessCtrl';
 import promptAction from '@ohos.promptAction';
-async function _getArrayByUri(uri: string) : Promise<ArrayBuffer[]>{
-  let inputs: ArrayBuffer[] = []
 
-  let file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-  Logger.info('MS_LITE_LOG: file fd: ' + file.fd);
-  let inputBuffer = new ArrayBuffer(CommonConstants.ARRAY_BUFFER_SIZE);
-  let readLen = fileIo.readSync(file.fd, inputBuffer);
-  Logger.info('MS_LITE_LOG: readSync data to file succeed and inputBuffer size is:' + readLen);
-  let imageSource = image.createImageSource(file.fd);
-  let pixelMap = await imageSource.createPixelMap();
-  let info = await pixelMap.getImageInfo();
+async function readImagePixels(uri: string): Promise<ArrayBuffer> {
+  const file: fileIo.File = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+  try {
+    const imageSource: image.ImageSource = image.createImageSource(file.fd);
+    try {
+      const pixelMap: image.PixelMap = await imageSource.createPixelMap();
+      try {
+        return await readCroppedPixels(pixelMap);
+      } finally {
+        await pixelMap.release();
+      }
+    } finally {
+      await imageSource.release();
+    }
+  } finally {
+    await fileIo.close(file);
+  }
+}
+
+async function readCroppedPixels(pixelMap: image.PixelMap): Promise<ArrayBuffer> {
+  let info: image.ImageInfo = await pixelMap.getImageInfo();
   Logger.info('MS_LITE_LOG: info.width = ' + info.size.width);
   Logger.info('MS_LITE_LOG: info.height = ' + info.size.height);
 
   await pixelMap.scale(CommonConstants.MAX_ZOOM_VALUE / info.size.width,
     CommonConstants.MAX_ZOOM_VALUE / info.size.height)
 
-  await pixelMap.crop({
+  const region: image.Region = {
     x: CommonConstants.X_COORDINATE,
     y: CommonConstants.Y_COORDINATE,
     size: {
       height: CommonConstants.MODEL_INPUT_HEIGHT,
       width: CommonConstants.MODEL_INPUT_WIDTH
     }
-  })
+  };
+  await pixelMap.crop(region);
 
   info = await pixelMap.getImageInfo();
   Logger.info('MS_LITE_LOG: crop info.width = ' + info.size.width);
   Logger.info('MS_LITE_LOG: crop info.height = ' + info.size.height);
 
-  const readBuffer = new ArrayBuffer(
+  const readBuffer: ArrayBuffer = new ArrayBuffer(
     CommonConstants.MODEL_INPUT_HEIGHT * CommonConstants.MODEL_INPUT_WIDTH * 4
   );
   await pixelMap.readPixelsToBuffer(readBuffer);
+  return readBuffer;
+}
 
+async function _getArrayByUri(uri: string): Promise<ArrayBuffer[]> {
+  const readBuffer: ArrayBuffer = await readImagePixels(uri);
   Logger.info('MS_LITE_LOG: Succeeded in reading image pixel data, buffer: ' +
   readBuffer.byteLength);
   const imageArr = new Uint8Array(
@@ -83,11 +99,8 @@ async function _getArrayByUri(uri: string) : Promise<ArrayBuffer[]>{
     printStr += ' ' + float32View[i];
   }
   Logger.info('MS_LITE_LOG: float32View data: ' + printStr);
-  inputs = [float32View.buffer]
-
-  fileIo.closeSync(file)
   Logger.info('=========MS_LITE_LOG PREPROCESS END=========');
-  return Promise.resolve(inputs)
+  return [float32View.buffer];
 }
 
 async function getArrayByUriDebug(uri: string) : Promise<ArrayBuffer[]>{
@@ -299,94 +312,48 @@ struct Index {
         this.uris = photoSelectResult.photoUris;
         Logger.info('MS_LITE_LOG: uri: ' + this.uris);
         try {
-          let file = fileIo.openSync(this.uris[0], fileIo.OpenMode.READ_ONLY);
-          Logger.info('MS_LITE_LOG: file fd: ' + file.fd);
-          let inputBuffer = new ArrayBuffer(CommonConstants.ARRAY_BUFFER_SIZE);
-          let readLen = fileIo.readSync(file.fd, inputBuffer);
-          Logger.info('MS_LITE_LOG: readSync data to file succeed and inputBuffer size is:' + readLen);
-          let imageSource = image.createImageSource(file.fd);
-          let pixelMap = await imageSource.createPixelMap();
-          let info = await pixelMap.getImageInfo();
-          Logger.info('MS_LITE_LOG: info.width = ' + info.size.width);
-          Logger.info('MS_LITE_LOG: info.height = ' + info.size.height);
-          pixelMap.scale(CommonConstants.MAX_ZOOM_VALUE / info.size.width,
-            CommonConstants.MAX_ZOOM_VALUE / info.size.height).then(() => {
-            pixelMap.crop(
-              { x: CommonConstants.X_COORDINATE,
-                y: CommonConstants.Y_COORDINATE, 
-                size: { height: CommonConstants.MODEL_INPUT_HEIGHT, width: CommonConstants.MODEL_INPUT_WIDTH } }
-            ).then(async () => {
-              let info = await pixelMap.getImageInfo();
-              Logger.info('MS_LITE_LOG: crop info.width = ' + info.size.width);
-              Logger.info('MS_LITE_LOG: crop info.height = ' + info.size.height);
-              let readBuffer = new ArrayBuffer(CommonConstants.MODEL_INPUT_HEIGHT * CommonConstants.MODEL_INPUT_WIDTH * 4);
-              await pixelMap.readPixelsToBuffer(readBuffer);
-              Logger.info('MS_LITE_LOG: Succeeded in reading image pixel data, buffer: ' +
-              readBuffer.byteLength);
-              const imageArr = new Uint8Array(
-                readBuffer.slice(0, CommonConstants.MODEL_INPUT_HEIGHT * CommonConstants.MODEL_INPUT_WIDTH * 4));
-              Logger.info('MS_LITE_LOG: imageArr length: ' + imageArr.length);
-              let float32View = new Float32Array(CommonConstants.MODEL_INPUT_HEIGHT * CommonConstants.MODEL_INPUT_WIDTH * 3);
-              let index = 0;
-              for (let i = 0; i < imageArr.length; i++) {
-                if ((i + 1) % 4 == 0) {
-                  float32View[index] = (imageArr[i - 3] / CommonConstants.RGB_MAX_VALUE - CommonConstants.MEANS[0]) / CommonConstants.STDS[0]; // B
-                  float32View[index+1] = (imageArr[i - 2] / CommonConstants.RGB_MAX_VALUE - CommonConstants.MEANS[1]) / CommonConstants.STDS[1]; // G
-                  float32View[index+2] = (imageArr[i - 1] / CommonConstants.RGB_MAX_VALUE - CommonConstants.MEANS[2]) / CommonConstants.STDS[2]; // R
-                  index += 3;
-                }
+          const inputs: ArrayBuffer[] = await _getArrayByUri(this.uris[0]);
+          // predict
+          modelPredict(modelBuffer.buffer.slice(0), inputs).then(outputs => {
+            Logger.info('=========MS_LITE_LOG: MS_LITE predict success=====');
+            for (let i = 0; i < outputs.length; i++) {
+              let out = new Float32Array(outputs[i].getData());
+              let printStr = '';
+
+              this.max = 1;
+              this.maxIndex = 0;
+              this.maxArray = [];
+              this.maxIndexArray = [];
+
+              for (let j = 0; j < out.length; j++) {
+                printStr += out[j].toString() + ',';
+                this.maxArray.push(Math.round(out[j] * CommonConstants.TEN_THOUSAND))
               }
-              Logger.info('MS_LITE_LOG: float32View length: ' + float32View.length);
-              let printStr = 'float32View data:';
-              for (let i = 0; i < 20; i++) {
-                printStr += ' ' + float32View[i];
-              }
-              Logger.info('MS_LITE_LOG: float32View data: ' + printStr);
-              let inputs: ArrayBuffer[] = [float32View.buffer];
-              // predict
-              modelPredict(modelBuffer.buffer.slice(0), inputs).then(outputs => {
-                Logger.info('=========MS_LITE_LOG: MS_LITE predict success=====');
-                for (let i = 0; i < outputs.length; i++) {
-                  let out = new Float32Array(outputs[i].getData());
-                  let printStr = '';
+              Logger.info('MS_LITE_LOG: ' + printStr);
 
-                  this.max = 1;
-                  this.maxIndex = 0;
-                  this.maxArray = [];
-                  this.maxIndexArray = [];
-
-                  for (let j = 0; j < out.length; j++) {
-                    printStr += out[j].toString() + ',';
-                    this.maxArray.push(Math.round(out[j] * CommonConstants.TEN_THOUSAND))
-                  }
-                  Logger.info('MS_LITE_LOG: ' + printStr);
-
-                  // let newArray = out.filter(value => value !== this.max)
-                  // for (let n = 0; n < 5; n++) {
-                  //   this.max = out[0];
-                  //   this.maxIndex = 0;
-                  //   for (let m = 0; m < newArray.length; m++) {
-                  //     if (newArray[m] > this.max) {
-                  //       this.max = newArray[m];
-                  //       this.maxIndex = m;
-                  //     }
-                  //   }
-                  //   let localMax: number = this.max;
-                  //   let localMaxIndex: number = this.maxIndex;
-                  //   this.maxArray.push(Math.round(localMax * CommonConstants.TEN_THOUSAND))
-                  //   this.maxIndexArray.push(localMaxIndex)
-                  //   newArray = newArray.filter(value => value !== this.max)
-                  // }
-                  Logger.info('MS_LITE_LOG: max:' + this.maxArray);
-                  Logger.info('MS_LITE_LOG: maxIndex:' + this.maxIndexArray);
-                }
-                Logger.info('=========MS_LITE_LOG END=========');
-              })
-            })
+              // let newArray = out.filter(value => value !== this.max)
+              // for (let n = 0; n < 5; n++) {
+              //   this.max = out[0];
+              //   this.maxIndex = 0;
+              //   for (let m = 0; m < newArray.length; m++) {
+              //     if (newArray[m] > this.max) {
+              //       this.max = newArray[m];
+              //       this.maxIndex = m;
+              //     }
+              //   }
+              //   let localMax: number = this.max;
+              //   let localMaxIndex: number = this.maxIndex;
+              //   this.maxArray.push(Math.round(localMax * CommonConstants.TEN_THOUSAND))
+              //   this.maxIndexArray.push(localMaxIndex)
+              //   newArray = newArray.filter(value => value !== this.max)
+              // }
+              Logger.info('MS_LITE_LOG: max:' + this.maxArray);
+              Logger.info('MS_LITE_LOG: maxIndex:' + this.maxIndexArray);
+            }
+            Logger.info('=========MS_LITE_LOG END=========');
           })
-          fileIo.closeSync(file)
         } catch (err) {
-          Logger.error('MS_LITE_LOG: uri: open file fd failed.' + err)
+          Logger.error('MS_LITE_LOG: image preprocessing failed.' + err)
         }
       })
     })
